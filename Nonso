@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import "@openzeppelin/contracts/access/Ownable.sol";
+import "@openzeppelin/contracts/security/Pausable.sol";
+import "@chainlink/contracts/src/v0.8/interfaces/AggregatorV3Interface.sol";
+
+interface IFlashLoanProvider {
+    function flashLoan(address borrower, uint256 amount) external;
+    function getCurrentBlockDebt() external view returns (uint256);
+}
+
+contract ChronoLockTrap is Ownable, Pausable {
+    // === Configuration Constants ===
+    uint256 public constant WINDOW_SIZE = 100;                     // Rolling window for stats
+    uint256 public constant TIMESTAMP_SIGMA_THRESHOLD = 3;         // 3σ deviation
+    uint256 public constant FLASH_LOAN_MAX_BLOCKS = 3;             // Max blocks for flash loan
+    uint256 public constant FLASH_LOAN_MIN_PROF_PCT = 70;          // 70% profit
+    uint256 public constant CROSS_CHAIN_MAX_SKEW = 30;             // 30 seconds max drift
+    uint256 public constant ENTROPY_SAMPLE_SIZE = 10;              // Tx ordering entropy sample
+
+    // === State Variables ===
+    AggregatorV3Interface public l1TimestampOracle;
+    AggregatorV3Interface public l2TimestampOracle;
+
+    // Rolling window data
+    uint256[WINDOW_SIZE] public timestampDeltas;
+    uint256 public windowIndex;
+    uint256 public windowSum;
+    uint256 public windowSumSquares;
+
+    // Flash loan tracking
+    mapping(address => uint256) public flashLoanStartBlock;
+    mapping(address => uint256) public flashLoanStartBalance;
+
+    // Validator & entropy tracking
+    mapping(uint256 => address) public blockProposer;
+    uint256[] public recentGasPrices;
+    uint256 public entropyCursor;
+
+    // Trap state
+    bool public trapTriggered;
+    string public triggerReason;
+    uint256 public triggerTimestamp;
+    bytes public forensicData;
+
+    // Events
+    event TrapTriggered(string reason, uint256 timestamp, bytes forensicData);
+    event TemporalMetric(string metric, uint256 value);
+    event FlashLoanDetected(address borrower, uint256 amount, uint256 startBlock);
+    event ValidatorDrift(uint256 blockNum, address proposer, uint256 prevTimestamp);
+
+    constructor(
+        address _l1Oracle,
+        address _l2Oracle
+    ) {
+        l1TimestampOracle = AggregatorV3Interface(_l1Oracle);
+        l2TimestampOracle = AggregatorV3Interface(_l2Oracle);
+        _pause(); // Start paused until initialized
+    }
+
+    // === External Analysis Trigger ===
+    function analyzeTemporalIntegrity() external whenNotPaused {
+        require(!trapTriggered, "Trap already triggered");
+
+        _updateTimestampDelta();
+        _checkTimestampAnomaly();
+        _checkFlashLoanManipulation();
+        _checkValidatorClockDrift();
+        _checkCrossChainTimestampSkew();
+        _checkTransactionOrderingEntropy();
+
+        _rotateWindow();
+    }
+
+    // === 1. Block Timestamp Delta Anomaly ===
+    function _updateTimestampDelta() internal {
+        uint256 prevBlockTime = block.timestamp - block.prevrandao; // prevrandao gives difficulty, use block.timestamp delta
+        uint256 currentDelta = block.timestamp - prevBlockTime;
+
+        if (windowIndex >= WINDOW_SIZE) {
+            uint256 oldestIndex = windowIndex % WINDOW_SIZE;
+            uint256 oldestDelta = timestampDeltas[oldestIndex];
+            windowSum = windowSum - oldestDelta + currentDelta;
+            windowSumSquares = windowSumSquares - (oldestDelta * oldestDelta) + (currentDelta * currentDelta);
+            timestampDeltas[oldestIndex] = currentDelta;
+        } else {
+            windowSum += currentDelta;
+            windowSumSquares += (currentDelta * currentDelta);
+            timestampDeltas[windowIndex] = currentDelta;
+        }
+        windowIndex++;
+    }
+
+    function _checkTimestampAnomaly() internal {
+        if (windowIndex < 10) return; // Warm-up period
+
+        uint256 count = windowIndex > WINDOW_SIZE ? WINDOW_SIZE : windowIndex;
+        uint256 mean = windowSum / count;
+        uint256 variance = (windowSumSquares / count) - (mean * mean);
+        uint256 stdDev = variance > 0 ? _sqrt(variance) : 0;
